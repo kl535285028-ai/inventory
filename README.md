@@ -1,137 +1,147 @@
-# Restaurant Mini ERP — Cloudflare Workers + D1
+# Restaurant Inventory ERP — Cloudflare Workers + D1
 
-独立部署的餐厅内部轻量 ERP MVP。项目与现有 POS 分开运行，预留 `/api/sales/import` 等接口供未来 POS 对接。
+本项目是在用户上传的 `restaurant-mini-erp-cloudflare` 基础代码上整理的完整进销存升级包。目标是让餐厅使用一套独立的库存系统：补货建议 → 按供应商生成内部采购单（不发送）→ 收货入库 → 库存 → 每日 POS 结单按配方扣原材料 → 盘点与差异 → 供应商应付及付款对账。
 
-## 当前包含
+> **上线状态说明**：代码与迁移已经完成静态检查和 SQLite 迁移检查，但没有连接用户的真实 GitHub、Cloudflare Worker 或 D1，也没有用真实 POS 导出文件完成业务验收。因此本包是可部署候选版本，不应在未完成 `DEPLOYMENT_CHECKLIST.md` 和真实数据测试前直接作为已经验收的生产系统。
 
-- 手机 / 平板 / 电脑响应式中文后台
-- 仓库总览：货品数量、低库存、待处理采购、库存估值、今日采购与支出
-- 货品主档：SKU、分类、基本单位、采购单位换算、最低/安全/目标库存、默认供应商、成本、库位、保质期
-- 供应商管理
-- 多仓库数据结构（初始建立 Main Store）
-- 库存流水：期初、采购收货、领料、损耗、盘点调整、退货；出库会检查可用库存
-- 每日补货建议：`max(0, target_stock - current_stock - outstanding_order_qty)`
-- 采购单建立、采购单明细及部分 / 全部收货
-- 收货时自动增加库存、写库存流水、更新最近采购成本
-- 库存盘点：创建盘点单、记录账面量和实盘量、确认过账后写调整流水
-- 菜品配方基础版（当前 UI 每个菜品先录入一项原材料；API 数据结构支持多项）
-- POS 订单导入 API：按配方扣料、外部订单编号防重复
-- 支出记录、账户及账户收支流水
-- 报表汇总、操作日志、货品及补货 CSV 导出
+## 1. 本次系统范围
 
-## 技术结构
+### 已纳入
+- 中文手机 / 平板 / 电脑后台。
+- 货品、分类、供应商、仓库管理；SKU 是新货品必填字段。
+- 采购单位换算：例如采购 1 箱，换算成库存基本单位 24 瓶。库存账本始终使用货品基本单位。
+- 采购订单：从当日补货建议中勾选需要采购的货品，按每个货品的默认供应商自动分组，每家供应商生成一张内部采购单；仅在系统内部生成采购单，不会执行供应商发送动作。采购单生成后状态为「已生成 · 待收货」；可在收货前编辑草稿，实际收到货物时按该单核对收货。
+- 收货入库：分批收货、送货单号、批次/有效期、最近采购成本更新、应付发票自动生成。
+- 采购退货：按原采购单和收货仓库校验退货量；出库流水和供应商贷项记录。
+- 库存余额与只追加库存流水：期初、采购收货、销售配方扣料、损耗、调拨、盘点调整、反向冲销。
+- 每日 POS 销售结单 CSV 导入；不是实时 POS 集成，也不依赖 POS API。
+- 销售 SKU → 销售配方 → 多个库存原材料 SKU：一个销售商品可以消耗多种原料，一个原料可以被多个销售商品共用。
+- POS SKU 映射表：POS 的商品 SKU 可以映射到系统销售配方 SKU。
+- 每日结单先整批验证映射、配方与库存；通过后一次性写入销售结单、销售消耗、库存余额、库存流水和审计。
+- 同一 POS 来源 / 营业日期 / 仓库只能有一张有效结单；冲销必须写反向流水，之后才可重新导入更正文件。
+- 配方快照保留每次结单时的原料用量，之后修改配方不会改变历史结单扣料。
+- 周一至周日的每种货品目标库存；补货公式：`max(0, 当日目标库存 - 当前库存 - 已生成但未收货采购量)`。新生成采购单采用 `draft` 状态，界面显示「已生成 · 待收货」；草稿计入未收采购数量，避免重复建议采购。草稿在收货前可以编辑；部分收货后变为 `part_received`，全部收货后变为 `received`，取消未收部分后变为 `cancelled`。保留旧版 `ordered` / `approved` 状态仅用于兼容既有历史单据。
+- 盘点草稿、盘点期间库存变化检测、授权过账；支持下载盘点 CSV 模板并导入实盘 CSV。
+- 供应商应付账款、收货应付发票、付款、贷项通知、供应商余额和逾期汇总。
+- 支出、现金/银行/电子钱包账户及交易流水。
+- 老板 / 店长 / 员工登录角色；服务端路由执行权限校验；PBKDF2 密码哈希；HttpOnly session cookie；初始密码必须修改。
+- CSV 导入导出、UTF-8 BOM、Excel 公式注入防护。
+- 库存流水、已过账销售/收货/退货/调拨/盘点记录、应付分录、账户交易核心字段、支出、成本历史及审计日志均有数据库不可变保护；账户交易仅允许更新对账标记。
+- D1 原子 `batch()` 保护关键多表写入；请求幂等键和单据号防止重复执行。
 
-- `public/index.html`：HTML + CSS + Vanilla JavaScript 前端
-- `src/index.js`：Cloudflare Worker API / 业务逻辑
-- `migrations/`：D1 数据库迁移
-- Cloudflare D1：共享云端业务数据
-- Cloudflare Workers Static Assets：同一 Worker 托管前端
+### 本期明确不做
+- 实时 POS API / 在线支付 / 会员积分。
+- 人工部门领料单或仓库发料单。原材料扣减以每日 POS 销售结单和配方为准。
+- 完整总账、税务申报、电子发票、FIFO 批次成本核算和银行自动对账。当前库存估值按最新采购单位成本近似，不是正式会计存货计价。
 
-D1 是团队共同使用的正式数据源。浏览器本地存储不作为库存账本，避免不同员工设备出现多份互不一致的库存。
+## 2. 补货采购单的生成方式（内部单据，不会发送）
 
-## 部署（Mac）
+1. 系统先按当前营业日星期目标、当前库存和已生成未收货数量计算建议采购量。
+2. 使用者勾选本次要采购的货品，可在表格修改采购单位数量。
+3. 系统按货品主档的默认供应商分组：每家供应商生成一张采购单，单内包含该供应商的所有已勾选货品。
+4. 这一步只在本系统保存采购单，不会执行外部发送动作；状态显示「已生成 · 待收货」。可按需要查看、打印或编辑未收货草稿。
+5. 供应商实际送货后，仓库人员选择采购单并核对实收量，才会增加库存并产生应付账款。
 
-需要安装 Node.js LTS。打开 Terminal：
+生成只是把采购单记录保存在系统内部，不会向供应商发送任何通知或消息。系统会将所选货品按默认供应商分成多张采购单，并让使用者查看、打印或调整单据。
+
+## 3. 销售商品与库存原料如何对应
+
+在「销售商品配方」内建立配方，例如：
+
+| POS 销售 SKU | POS 商品 | 库存 SKU | 每份消耗 | 基本单位 |
+|---|---|---|---:|---|
+| F001 | 炸鸡腿饭 | RICE001 | 0.15 | kg |
+| F001 | 炸鸡腿饭 | CHICKEN001 | 1 | pcs |
+| F001 | 炸鸡腿饭 | OIL001 | 0.02 | L |
+| F001 | 炸鸡腿饭 | SEASON001 | 0.01 | kg |
+
+当 POS 结单显示 F001 销售 100 份，系统就会扣白米 15 kg、鸡腿 100 pcs、油 2 L、调味料 1 kg。系统不会把「炸鸡腿饭」当作原材料库存。
+
+配方数量一律填写为库存货品的**基本单位**。例如米的基本单位是 kg，就填写 0.15 kg；不要填 150，除非库存基本单位是 g。
+
+### 重要销售导入规则
+- POS 结单 CSV 必须至少有商品 SKU 和销售数量；销售金额列可选。
+- 上传后选定营业日期、来源、扣减仓库，再选择 CSV 中 SKU / 数量 / 名称 / 金额对应列。
+- POS SKU 必须已经映射到销售配方；没有配方或配方没有原材料时整批不入账。
+- 任何原材料库存不足时整批不会过账，不允许部分商品已扣、部分商品未扣。
+- 若当天 POS 文件更正，先冲销原结单，再上传更正文件；冲销会按原结单快照恢复原料，不读取当前新配方。
+- 一天多份文件、同日多班次、跨仓库结单等场景，必须在正式上线前确定 `source` / 营业日切分规则；当前唯一键按 POS 来源 + 营业日期 + 仓库控制。
+
+## 4. 角色权限
+
+| 角色 | 权限范围 |
+|---|---|
+| 老板 | 全部业务、员工权限、应付、支出、账户、系统配置 |
+| 店长 | 日常货品/供应商/采购/收货、配方、销售结单、盘点过账、库存操作；不管理老板账号及账户财务 |
+| 员工 | 查看库存、录入采购、收货和盘点草稿；不能过账盘点、改配方、导入销售或改库存账本 |
+
+员工角色和页面隐藏只作为界面体验；真正权限在 Worker API 再检查。账户密码使用 PBKDF2-SHA256 哈希，不以明文保存。新建账号首次登录必须改密码。
+
+## 5. 数据准确性约定
+
+- 金额字段以整数 sen 存储。
+- 数量以货品基本单位存储，按 6 位小数舍入；不适合计量到 0.000001 的超精细原料，请选择更适合的基本单位。
+- 采购单位换算是货品主档字段，采购订单会保存当时的换算快照；修改货品换算不会改变既有采购单。补货一键生成会按供应商分别建立内部采购单（状态为 `draft`，界面显示「已生成 · 待收货」）；即使不对外发送，这些内部单据的未收数量也会计入补货公式，防止每天重复生成同一批采购需求。
+- 已经有库存/流水/配方/收货历史的货品，不允许直接更改基本单位；请建立新 SKU 并保留旧 SKU 历史。
+- 库存调整不能直接覆盖余额；通过盘点过账、销售结单、收货、采购退货、损耗或调拨写流水。
+- 已过账库存流水、应付分录、付款分配和审计记录不能编辑或删除；使用冲销/反向单据更正。
+- 按供应商批量生成采购单、采购收货、POS 结单过账、盘点过账和调拨使用 D1 `batch()` 原子写入。D1 官方说明 `batch()` 中任一 statement 失败时整个 batch 回滚。详见 Cloudflare D1 文档：<https://developers.cloudflare.com/d1/worker-api/d1-database/>。
+
+## 6. 首次配置
+
+1. 在 Mac 安装 Node.js LTS 和 npm。
+2. 解压本项目并进入目录：
+
+   ```bash
+   cd restaurant-inventory-cloudflare
+   npm install
+   npx wrangler login
+   ```
+
+3. **不要直接覆盖你当前线上 `wrangler.toml`。** 上传包中的配置仅是原项目快照；请和你 GitHub `inventory` 仓库当前配置逐项比较，保留现有 Worker 名称、D1 数据库 ID、ASSETS / DB binding 和环境变量。不要新建数据库。
+4. 先按照 `DEPLOYMENT_CHECKLIST.md` 做数据库备份与迁移状态检查。
+5. `0001_initial.sql`、`0002_erp_modules.sql` 是本项目原有迁移；本次新增 `0003_commercial_inventory.sql`、`0004_bootstrap_guard.sql` 和 `0005_ledger_integrity.sql`。必须按远端迁移记录逐一判断，只应用尚未登记且结构兼容的版本；不得重复执行任何已应用迁移。
+6. 设置一次性管理员初始化 Secret：
+
+   ```bash
+   npx wrangler secret put BOOTSTRAP_ADMIN_PASSWORD
+   ```
+
+   输入至少 20 位随机值；它只用于第一次创建老板账号。不要把 Secret 放进 GitHub、HTML 或聊天窗口。
+7. 先本地测试，再部署代码。首次打开 Worker 页面，在登录区展开「初始化管理员」，输入一次性 Secret、老板账号和至少 12 位登录密码。首次登录会强制修改密码。初始化成功后立即删除 Worker Secret：
+
+   ```bash
+   npx wrangler secret delete BOOTSTRAP_ADMIN_PASSWORD
+   ```
+
+## 7. 常用命令
 
 ```bash
-cd restaurant-inventory-cloudflare
-npm install
-npx wrangler login
-```
+# 代码 / 页面脚本语法及迁移检查
+npm run check
 
-创建独立数据库：
+# 查看远端 D1 迁移状态
+npx wrangler d1 migrations list restaurant-mini-erp-db --remote
 
-```bash
-npx wrangler d1 create restaurant-mini-erp-db
-```
+# 导出远端完整数据库（包含业务数据，需安全保管）
+npx wrangler d1 export restaurant-mini-erp-db --remote --output=./backup-before-upgrade.sql
 
-把命令返回的 `database_id` 复制到 `wrangler.toml`，替换：
+# 仅导出远端数据库结构
+npx wrangler d1 export restaurant-mini-erp-db --remote --output=./d1-schema.sql --no-data
 
-```toml
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
-```
-
-先在本机建立测试数据库并启动：
-
-```bash
-npm run db:migrate:local
+# 本地运行（需要先按确认的迁移建立本地测试库）
 npm run dev
 ```
 
-本地访问 Wrangler 显示的网址，确认页面可以打开后，部署正式数据库：
+**不要直接运行** `npm run db:migrate:remote`，除非已完成 `DEPLOYMENT_CHECKLIST.md` 中的 schema 核对、完整备份、迁移状态核对和测试库演练。此命令会应用所有尚未登记的迁移。
 
-```bash
-npm run db:migrate:remote
-npm run deploy
-```
+## 8. 部署前必须用真实数据验收
 
-Wrangler 会显示线上 Worker URL。团队使用该 URL，或在 Cloudflare 配置自有子域名。
+以下项目没有真实 POS CSV 和线上 D1 时不能在本地项目包里替你验证：
+- 你的 POS CSV 实际字段名、SKU 是否稳定、销售退单/赠送/套餐/加料如何表达。
+- 现有 D1 是否已执行 0003 / 0004 / 0005 或含有同名字段/表。
+- 现有数据是否有重复 SKU / 供应商名称、空 SKU、余额与历史流水差异。
+- 采购收货和退货的真实仓库流程、付款条件、财务账户期初余额。
+- 不同设备并发导入、Cloudflare 生产域名和 Access/网络策略。
 
-## 上线前必须完成的安全配置
-
-**不要把目前 API 裸露在公网直接给员工使用。** 当前 MVP 尚未内置完整登录、角色权限和逐条授权。正式给团队使用前：
-
-1. 在 Cloudflare Zero Trust 中建立 Cloudflare Access 应用，保护整个 Worker 域名（包括 `/api/*`）。
-2. 只允许指定员工邮箱或组织身份进入；不要使用公开访问策略。
-3. 建立定期 D1 备份 / 导出流程，并先在测试环境恢复演练。
-4. 为采购审批、盘点过账、销售导入等敏感操作制定负责人制度。
-5. 不要把真实员工个人资料、银行卡凭据或 POS 密钥写入前端；密钥应放 Worker Secrets。
-
-Access 可以保护整个应用入口，但当前应用内还没有按员工角色隐藏按钮或执行细粒度权限校验。角色权限属于上线前下一阶段工作。
-
-## 重要业务说明 / 当前边界
-
-- 所有金额以整数 sen 存储，不用浮点数保存金额。
-- 库存数量按货品基本单位保存；采购单位换算字段目前作为主档资料，采购收货录入量仍需使用基本单位。正式使用前要统一箱 / 包 / KG 的换算规则。
-- 采购单界面当前每张单录入一项货品行；数据库支持多行，后续应扩展为多行采购编辑器。
-- 菜品配方 UI 当前先录入一项原料；API 与数据库支持多项配方行，完整多原料编辑器需要下一迭代。
-- POS 导入 API 目前接受已映射到本系统 `recipe_id` 的订单行。正式接 POS 前需做 SKU 映射、订单取消 / 退款冲销、套餐 / 加料规则和失败重试。
-- 账户目前支持账户余额流水和支出记录；尚未实现银行对账单导入、自动匹配和锁账。
-- 目前没有完整多分店权限、审批工作流、供应商应付账龄、FIFO 成本核算或电子发票功能。
-- 这是可继续迭代的内部 ERP MVP，不应当宣称为完整生产级 ERP。
-
-## 关键 API
-
-- `GET /api/health`
-- `GET /api/dashboard`
-- `GET, POST /api/items`; `PUT /api/items/:id`
-- `GET, POST /api/categories`
-- `GET, POST /api/suppliers`
-- `GET /api/locations`
-- `GET, POST /api/movements`
-- `GET /api/reorder`
-- `GET, POST /api/purchase-orders`
-- `GET /api/purchase-orders/:id/lines`
-- `POST /api/purchase-orders/:id/receive`
-- `GET, POST /api/stock-counts`; `POST /api/stock-counts/:id/post`
-- `GET, POST /api/recipes`
-- `POST /api/sales/import`
-- `GET, POST /api/expenses`
-- `GET, POST /api/accounts`
-- `GET, POST /api/finance/transactions`
-- `GET /api/reports/summary`
-- `GET /api/audit`
-
-### POS 导入示例
-
-```json
-{
-  "source": "your-pos",
-  "external_order_id": "POS-ORDER-000123",
-  "location_id": 1,
-  "total_cents": 2990,
-  "lines": [
-    { "recipe_id": 1, "quantity": 2, "unit_price_cents": 1495 }
-  ]
-}
-```
-
-订单行必须先映射到系统菜品配方。相同 `external_order_id` 重复提交会返回 duplicate，不会再次扣料。
-
-## 检查
-
-```bash
-npm run check
-```
-
-数据库迁移已用 SQLite 执行语法检查；正式部署前仍需在 Cloudflare D1 测试环境完整走一遍采购、收货、领料、盘点和 POS 导入流程。
+请按 `DEPLOYMENT_CHECKLIST.md` 和 `tests/ACCEPTANCE_TESTS.md` 逐项验收。未通过前不要对营业员工开放。
