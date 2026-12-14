@@ -47,6 +47,118 @@ async function api(request, env) {
   if (['POST','PUT','PATCH'].includes(method)) { try { b = await request.json(); } catch { return fail('请求内容不是有效 JSON。'); } }
   if (method === 'GET' && path === '/health') return json({ ok: true, app: env.APP_NAME || 'Restaurant Mini ERP', time: new Date().toISOString() });
   if (method === 'GET' && path === '/dashboard') return json(await dashboard(db));
+  if (method === 'POST' && path === '/imports/items') {
+    const list = Array.isArray(b.rows) ? b.rows : [];
+    if (!list.length || list.length > 500) return fail('每次请导入 1–500 行货品资料。');
+    const seen = new Set(), clean = [];
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i] || {}, sku = s(x.sku), name = s(x.name), unit = s(x.base_unit);
+      if (!sku || !name || !unit) return fail(`第 ${i+2} 行：SKU、货品名称、基本单位必填。`);
+      if (seen.has(sku)) return fail(`CSV 内 SKU 重复：${sku}。请先修正文件。`);
+      seen.add(sku);
+      const vals = ['purchase_to_base','min_stock','safety_stock','target_stock','last_unit_cost_rm','shelf_life_days'].map(k => x[k] === '' || x[k] == null ? null : Number(x[k]));
+      if (vals.some(v => v !== null && !Number.isFinite(v))) return fail(`第 ${i+2} 行：数量或成本不是有效数字。`);
+      if ((vals[0] !== null && vals[0] <= 0) || vals.slice(1,5).some(v => v !== null && v < 0)) return fail(`第 ${i+2} 行：换算比例必须大于 0，库存/成本不能小于 0。`);
+      clean.push({sku,name,unit,category:s(x.category),purchase_unit:s(x.purchase_unit),purchase_to_base:vals[0] ?? 1,min_stock:vals[1] ?? 0,safety_stock:vals[2] ?? 0,target_stock:vals[3] ?? 0,last_unit_cost_cents:Math.round((vals[4] ?? 0)*100),shelf_life_days:vals[5],default_supplier:s(x.default_supplier),storage_location:s(x.storage_location),notes:s(x.notes)});
+    }
+    const cats = [...new Set(clean.map(x=>x.category).filter(Boolean))];
+    if (cats.length) await db.batch(cats.map(name=>db.prepare('INSERT OR IGNORE INTO categories(name) VALUES(?)').bind(name)));
+    const prepared = [];
+    for (let i=0;i<clean.length;i++) {
+      const x=clean[i];
+      let supplierId=null;
+      if (x.default_supplier) {
+        const sup=await one(db,'SELECT id FROM suppliers WHERE name=? AND is_active=1 ORDER BY id LIMIT 1',x.default_supplier);
+        if (!sup) return fail(`SKU ${x.sku}：找不到供应商「${x.default_supplier}」，请先导入或建立供应商。`);
+        supplierId=sup.id;
+      }
+      prepared.push(db.prepare(`INSERT INTO items(sku,name,category_id,base_unit,purchase_unit,purchase_to_base,min_stock,safety_stock,target_stock,default_supplier_id,storage_location,shelf_life_days,last_unit_cost_cents,notes)
+        VALUES(?,?,(SELECT id FROM categories WHERE name=?),?,?,?,?,?,?,?, ?,?,?,?)
+        ON CONFLICT(sku) DO UPDATE SET name=excluded.name,category_id=excluded.category_id,base_unit=excluded.base_unit,purchase_unit=excluded.purchase_unit,purchase_to_base=excluded.purchase_to_base,min_stock=excluded.min_stock,safety_stock=excluded.safety_stock,target_stock=excluded.target_stock,default_supplier_id=excluded.default_supplier_id,storage_location=excluded.storage_location,shelf_life_days=excluded.shelf_life_days,last_unit_cost_cents=excluded.last_unit_cost_cents,notes=excluded.notes,is_active=1,updated_at=CURRENT_TIMESTAMP`)
+        .bind(x.sku,x.name,x.category,x.unit,x.purchase_unit||null,x.purchase_to_base,x.min_stock,x.safety_stock,x.target_stock,supplierId,x.storage_location||null,x.shelf_life_days,x.last_unit_cost_cents,x.notes||null));
+    }
+    await db.batch(prepared);
+    await db.prepare('INSERT INTO audit_logs(actor,action,entity_type,details_json) VALUES(?,?,?,?)').bind(actor(b),'csv_import','items',JSON.stringify({rows:clean.length,skus:clean.map(x=>x.sku)})).run();
+    return json({success:true,processed:clean.length,created_or_updated:clean.length});
+  }
+  if (method === 'POST' && path === '/imports/opening-stock') {
+    const list=Array.isArray(b.rows)?b.rows:[];
+    if(!list.length||list.length>500)return fail('每次请导入 1–500 行期初库存。');
+    const seen=new Set(),prepared=[];
+    for(let i=0;i<list.length;i++){
+      const x=list[i]||{},sku=s(x.sku),warehouse=s(x.warehouse),qty=Number(x.quantity),cost=x.unit_cost_rm===''||x.unit_cost_rm==null?0:Number(x.unit_cost_rm);
+      if(!sku||!warehouse||!Number.isFinite(qty)||qty<0||!Number.isFinite(cost)||cost<0)return fail(`第 ${i+2} 行：SKU、仓库必填；数量和成本必须是大于或等于 0 的数字。`);
+      const key=sku+'::'+warehouse;if(seen.has(key))return fail(`CSV 内重复的 SKU/仓库组合：${key}。`);seen.add(key);
+      const item=await one(db,'SELECT id,last_unit_cost_cents FROM items WHERE sku=? AND is_active=1',sku);
+      if(!item)return fail(`第 ${i+2} 行：找不到启用中的 SKU ${sku}，请先导入货品资料。`);
+      const loc=await one(db,'SELECT id FROM locations WHERE name=? AND is_active=1',warehouse);
+      if(!loc)return fail(`第 ${i+2} 行：找不到仓库「${warehouse}」，请先在系统建立仓库。`);
+      const bal=await one(db,'SELECT quantity FROM stock_balances WHERE item_id=? AND location_id=?',item.id,loc.id);
+      if(n(bal?.quantity)!==0)return fail(`SKU ${sku} 在「${warehouse}」已有库存，不允许再次导入期初库存，以免覆盖或重复入账。`);
+      prepared.push({item_id:item.id,location_id:loc.id,quantity:qty,unit_cost_cents:Math.round(cost*100),batch_code:s(x.batch_code)||null,expiry_date:s(x.expiry_date)||null,reason:s(x.reason)||'CSV 期初库存导入'});
+    }
+    const stmts=[];
+    for(const x of prepared){if(x.quantity===0)continue;stmts.push(db.prepare('INSERT INTO stock_balances(item_id,location_id,quantity) VALUES(?,?,?) ON CONFLICT(item_id,location_id) DO UPDATE SET quantity=excluded.quantity,updated_at=CURRENT_TIMESTAMP').bind(x.item_id,x.location_id,x.quantity));stmts.push(db.prepare(`INSERT INTO stock_movements(item_id,location_id,movement_type,quantity,unit_cost_cents,batch_code,expiry_date,reason,performed_by,reference_type) VALUES(?,?,'opening',?,?,?,?,?,?, 'csv_import')`).bind(x.item_id,x.location_id,x.quantity,x.unit_cost_cents,x.batch_code,x.expiry_date,x.reason,actor(b)));}
+    if(stmts.length)await db.batch(stmts);
+    await db.prepare('INSERT INTO audit_logs(actor,action,entity_type,details_json) VALUES(?,?,?,?)').bind(actor(b),'csv_import','opening_stock',JSON.stringify({rows:prepared.length,nonzero_rows:prepared.filter(x=>x.quantity>0).length})).run();
+    return json({success:true,processed:prepared.length,stock_rows:prepared.filter(x=>x.quantity>0).length});
+  }
+  if (method === 'POST' && path === '/imports/suppliers') {
+    const list = Array.isArray(b.rows) ? b.rows : [];
+    if (!list.length || list.length > 500) return fail('每次请导入 1–500 行供应商资料。');
+    const seen=new Set(), stmts=[];
+    for(let i=0;i<list.length;i++){
+      const x=list[i]||{}, name=s(x.name);
+      if(!name)return fail(`第 ${i+2} 行：供应商名称必填。`);
+      if(seen.has(name))return fail(`CSV 内供应商名称重复：${name}。请先修正文件。`); seen.add(name);
+      const lead=x.lead_time_days===''||x.lead_time_days==null?1:Number(x.lead_time_days);
+      if(!Number.isInteger(lead)||lead<0)return fail(`第 ${i+2} 行：交货天数必须是大于或等于 0 的整数。`);
+      const existing=await one(db,'SELECT id FROM suppliers WHERE name=? ORDER BY id LIMIT 1',name);
+      if(existing) stmts.push(db.prepare('UPDATE suppliers SET contact_person=?,phone=?,email=?,address=?,payment_terms=?,lead_time_days=?,notes=?,is_active=1 WHERE id=?').bind(s(x.contact_person)||null,s(x.phone)||null,s(x.email)||null,s(x.address)||null,s(x.payment_terms)||null,lead,s(x.notes)||null,existing.id));
+      else stmts.push(db.prepare('INSERT INTO suppliers(name,contact_person,phone,email,address,payment_terms,lead_time_days,notes) VALUES(?,?,?,?,?,?,?,?)').bind(name,s(x.contact_person)||null,s(x.phone)||null,s(x.email)||null,s(x.address)||null,s(x.payment_terms)||null,lead,s(x.notes)||null));
+    }
+    await db.batch(stmts);
+    await db.prepare('INSERT INTO audit_logs(actor,action,entity_type,details_json) VALUES(?,?,?,?)').bind(actor(b),'csv_import','suppliers',JSON.stringify({rows:list.length,names:[...seen]})).run();
+    return json({success:true,processed:list.length,created_or_updated:list.length});
+  }
+  if (method === 'GET' && path.startsWith('/exports/')) {
+    const type = path.slice('/exports/'.length);
+    const from = s(url.searchParams.get('from'));
+    const to = s(url.searchParams.get('to'));
+    const dateFilter = (column) => ({ sql: ` WHERE (?='' OR date(${column})>=date(?)) AND (?='' OR date(${column})<=date(?))`, args: [from, from, to, to] });
+    const exports = {
+      items: {
+        sql: `SELECT i.id,i.sku,i.name,c.name AS category,i.base_unit,i.purchase_unit,i.purchase_to_base,i.min_stock,i.safety_stock,i.target_stock,COALESCE(s.name,'') AS default_supplier,i.storage_location,i.shelf_life_days,ROUND(i.last_unit_cost_cents/100.0,2) AS last_unit_cost_rm,i.notes,i.created_at,i.updated_at FROM items i LEFT JOIN categories c ON c.id=i.category_id LEFT JOIN suppliers s ON s.id=i.default_supplier_id ORDER BY i.name`, args: []
+      },
+      inventory: {
+        sql: `SELECT i.sku,i.name AS item_name,c.name AS category,l.name AS warehouse,i.base_unit,COALESCE(b.quantity,0) AS current_quantity,i.min_stock,i.target_stock,ROUND(i.last_unit_cost_cents/100.0,2) AS unit_cost_rm,ROUND(COALESCE(b.quantity,0)*i.last_unit_cost_cents/100.0,2) AS stock_value_rm,b.updated_at FROM items i CROSS JOIN locations l LEFT JOIN categories c ON c.id=i.category_id LEFT JOIN stock_balances b ON b.item_id=i.id AND b.location_id=l.id WHERE i.is_active=1 AND l.is_active=1 ORDER BY l.name,i.name`, args: []
+      },
+      movements: {
+        sql: `SELECT m.id,m.created_at,i.sku,i.name AS item_name,l.name AS warehouse,i.base_unit,m.movement_type,m.quantity,ROUND(m.unit_cost_cents/100.0,2) AS unit_cost_rm,m.reference_type,m.reference_id,m.batch_code,m.expiry_date,m.reason,m.performed_by FROM stock_movements m JOIN items i ON i.id=m.item_id JOIN locations l ON l.id=m.location_id`, dateColumn: 'm.created_at', order: ' ORDER BY m.created_at DESC,m.id DESC'
+      },
+      suppliers: {
+        sql: `SELECT id,name,contact_person,phone,email,address,payment_terms,lead_time_days,notes,is_active,created_at FROM suppliers ORDER BY name`, args: []
+      },
+      purchases: {
+        sql: `SELECT p.po_number,p.order_date,p.expected_date,p.status,s.name AS supplier,i.sku,i.name AS item_name,i.base_unit,li.ordered_qty,li.received_qty,(li.ordered_qty-li.received_qty) AS outstanding_qty,ROUND(li.unit_cost_cents/100.0,2) AS unit_cost_rm,ROUND(li.line_total_cents/100.0,2) AS line_total_rm,p.created_by,p.notes FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id JOIN purchase_order_items li ON li.purchase_order_id=p.id JOIN items i ON i.id=li.item_id`, dateColumn: 'p.order_date', order: ' ORDER BY p.order_date DESC,p.po_number'
+      },
+      counts: {
+        sql: `SELECT c.count_number,c.created_at,c.counted_at,c.status,c.counted_by,l.name AS warehouse,i.sku,i.name AS item_name,i.base_unit,ci.system_qty,ci.counted_qty,ci.variance_qty,c.notes FROM stock_counts c JOIN locations l ON l.id=c.location_id JOIN stock_count_items ci ON ci.stock_count_id=c.id JOIN items i ON i.id=ci.item_id`, dateColumn: 'c.created_at', order: ' ORDER BY c.created_at DESC,c.count_number,i.name'
+      },
+      expenses: {
+        sql: `SELECT e.expense_date,e.category,e.description,ROUND(e.amount_cents/100.0,2) AS amount_rm,s.name AS supplier,e.status,e.reference_no,e.created_by,e.created_at FROM expenses e LEFT JOIN suppliers s ON s.id=e.supplier_id`, dateColumn: 'e.expense_date', order: ' ORDER BY e.expense_date DESC,e.id DESC'
+      },
+      finance: {
+        sql: `SELECT t.transaction_date,a.name AS account,a.account_type,t.direction,t.category,t.description,ROUND(t.amount_cents/100.0,2) AS amount_rm,t.reference_no,t.reconciled,t.created_at FROM finance_transactions t JOIN finance_accounts a ON a.id=t.account_id`, dateColumn: 't.transaction_date', order: ' ORDER BY t.transaction_date DESC,t.id DESC'
+      }
+    };
+    const spec = exports[type];
+    if (!spec) return fail('不支持的导出类型。', 404);
+    let sql = spec.sql, args = [];
+    if (spec.dateColumn) { const f = dateFilter(spec.dateColumn); sql += f.sql; args = f.args; }
+    if (spec.order) sql += spec.order;
+    return json(await rows(db, sql, ...args));
+  }
 
   if (path === '/items' && method === 'GET') return json(await rows(db, `SELECT i.*,c.name category_name,s.name supplier_name,COALESCE((SELECT SUM(quantity) FROM stock_balances WHERE item_id=i.id),0) current_stock FROM items i LEFT JOIN categories c ON c.id=i.category_id LEFT JOIN suppliers s ON s.id=i.default_supplier_id WHERE i.is_active=1 ORDER BY i.name`));
   if (path === '/items' && method === 'POST') {
