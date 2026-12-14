@@ -100,7 +100,7 @@
 
 3. **不要直接覆盖你当前线上 `wrangler.toml`。** 上传包中的配置仅是原项目快照；请和你 GitHub `inventory` 仓库当前配置逐项比较，保留现有 Worker 名称、D1 数据库 ID、ASSETS / DB binding 和环境变量。不要新建数据库。
 4. 先按照 `DEPLOYMENT_CHECKLIST.md` 做数据库备份与迁移状态检查。
-5. `0001_initial.sql`、`0002_erp_modules.sql` 是本项目原有迁移；本次新增 `0003_commercial_inventory.sql`、`0004_bootstrap_guard.sql`、`0005_ledger_integrity.sql` 和 `0006_custom_positions_permissions.sql`。必须按远端迁移记录逐一判断，只应用尚未登记且结构兼容的版本；不得重复执行任何已应用迁移。`0006_custom_positions_permissions.sql` 依赖 `0003` 创建的 `app_users`。
+5. 按远端迁移记录逐一判断迁移状态，只应用尚未登记且结构兼容的版本；不得重复执行任何已应用迁移。`0006_custom_positions_permissions.sql` 依赖 `0003` 创建的 `app_users`；`0009_user_last_login.sql` 为账号管理添加最后登录时间。`0007` 和 `0008` 保留为空迁移以避免预置或重设共享管理员凭据。
 6. 设置一次性管理员初始化 Secret：
 
    ```bash
@@ -108,11 +108,13 @@
    ```
 
    输入至少 20 位随机值；它只用于第一次创建老板账号。不要把 Secret 放进 GitHub、HTML 或聊天窗口。
-7. 先本地测试，再部署代码。首次打开 Worker 页面，在登录区展开「初始化管理员」，输入一次性 Secret、老板账号和至少 12 位登录密码。首次登录会强制修改密码。初始化成功后立即删除 Worker Secret：
+7. 先本地测试，再部署代码。首次打开 Worker 页面，点击「首次启用：初始化管理员」，输入一次性 Secret、老板账号（默认建议 `admin`）和至少 12 位初始密码。不要使用公开、简单或重复密码。首次登录会强制修改密码。初始化成功后立即删除 Worker Secret：
 
    ```bash
    npx wrangler secret delete BOOTSTRAP_ADMIN_PASSWORD
    ```
+
+若旧部署已经应用原版 `0007_seed_owner_0001.sql` 或 `0008_reset_owner_0001_password.sql`，这些版本可能已创建或重设过公开的默认凭据；将迁移文件改为空不会撤销已执行的数据库变更。上线前必须先核对迁移记录与管理员账号，停用/安全重设受影响的密码，并检查相关登录审计记录；不要在未备份和确认账号归属前删除或重建用户。
 
 ## 7. 常用命令
 

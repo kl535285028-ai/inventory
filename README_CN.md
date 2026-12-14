@@ -1,29 +1,27 @@
-# 预置老板登录账号更新
+# 管理员初始化与账号安全
 
-## 登录账号
-- 用户名：`0001`
-- 临时密码：`88888888`
-- 首次登录：系统强制要求立即修改密码（至少 12 位）。
+## 首次初始化
 
-## 文件
-- `src/index.js`：保留现有登录、会话与权限后端。
-- `public/index.html`：移除首次启用表单，保留普通登录页面。
-- `migrations/0007_seed_owner_0001.sql`：在 app_users 为空时预置唯一老板账号；密码哈希与 Worker PBKDF2 参数一致。
+首次部署只通过 Cloudflare Worker Secret `BOOTSTRAP_ADMIN_PASSWORD` 启用一个超级管理员。初始化界面仅在 D1 尚无用户且初始化锁不存在时显示。建议管理员账号使用 `admin`；初始密码由部署者安全输入，至少 12 位，并在首次登录后强制更换。仓库和 SQL 迁移不包含固定密码或预置管理员。
 
-## 安装前提
-此迁移依赖 0003（app_users / app_sessions 等）、0004（app_bootstrap_lock）和 0006（app_positions / app_user_positions）已经成功应用。不要跳过或猜测迁移顺序。
+1. 备份并核对现有 D1 数据及迁移状态，先在测试库演练。
+2. 设置至少 20 位的随机 Secret：
 
-## 操作
-1. 将本包内文件放进 GitHub 仓库同名路径：覆盖 `src/index.js`、`public/index.html`，新增 `migrations/0007_seed_owner_0001.sql`。
-2. 在 Mac Terminal 运行：
-   `npx wrangler d1 migrations list restaurant-mini-erp-db --remote`
-3. 先核对远端已执行迁移包含 0003、0004、0006（并确认 0005 状态与当前代码版本相符）。若未按顺序完成，请先核对现有 schema，不要直接运行迁移。
-4. 确认 0007 是待执行迁移后，再执行：
-   `npx wrangler d1 migrations apply restaurant-mini-erp-db --remote`
-5. 部署更新后的 Worker。若 GitHub 已连接自动部署，确认最新 deployment 成功；否则用当前项目的 Wrangler 部署流程。
-6. 打开网站，使用 `0001` / `88888888` 登录。登录成功后会强制要求设置至少 12 位的新密码。
+   ```bash
+   npx wrangler secret put BOOTSTRAP_ADMIN_PASSWORD
+   ```
 
-## 重要
-- 本包不会直接连接或修改你的 Cloudflare D1。必须由你上传、执行迁移并部署后账号才会生效。
-- 不要把临时密码用于其他网站；首次登录立即更换。
-- 如果数据库已有用户，本迁移不会强行覆盖或创建第二个老板账号。
+3. 应用尚未执行且确认兼容的迁移并部署 Worker。
+4. 在登录页点击「首次启用：初始化管理员」，输入 Secret、管理员账号、显示名和至少 12 位初始密码。
+5. 初始化后立即删除 Secret，并在首次登录时设置新的个人密码：
+
+   ```bash
+   npx wrangler secret delete BOOTSTRAP_ADMIN_PASSWORD
+   ```
+
+## 迁移注意事项
+
+- `0007_seed_owner_0001.sql` 和 `0008_reset_owner_0001_password.sql` 保留为空迁移，不再创建或重设共享管理员密码。
+- `0009_user_last_login.sql` 为账号管理添加最后登录时间。
+- 如果旧版本的 0007 / 0008 已经在生产 D1 执行，清空迁移文件不会撤销数据库的历史写入。上线前应检查账号、登录审计及迁移记录，并由受信任管理员安全轮换凭据；不要删除或重建未知归属的账号。
+- 未配置真实 Cloudflare 账号、Worker Secret 和生产 D1 时，本地检查不能证明已完成生产部署或数据恢复演练。
