@@ -16,7 +16,7 @@
       <label class="field">一次性初始化密钥<input id="bootstrapSecret" type="password" autocomplete="off" minlength="20" required></label>
       <label class="field">管理员账号<input id="bootstrapUser" value="admin" autocomplete="username" required></label>
       <label class="field">显示名称<input id="bootstrapName" value="管理员" required></label>
-      <label class="field">初始密码（至少 12 位）<input id="bootstrapPassword" type="password" autocomplete="new-password" minlength="12" value="111122223333" required></label>
+      <label class="field">初始密码（至少 12 位）<input id="bootstrapPassword" type="password" autocomplete="new-password" minlength="12" required></label>
       <button class="btn" type="submit">创建超级管理员</button>
       <p class="tag">密码只在此处提交并以随机盐哈希保存；初始化后首次登录必须立即更改。请勿使用公开或弱口令。</p>
     </form>
@@ -125,7 +125,7 @@ function openAPPayment(){const paymentIdempotencyKey=crypto.randomUUID();const s
 async function renderUsers(){
  const users=await api('/users');
  positionsCache=await api('/positions');
- $('#usersTable').innerHTML=table(['登录账号','显示名称','职位','状态','首次改密','最后登录','创建时间','操作'],users.map(x=>`<tr><td><b>${esc(x.username)}</b></td><td>${esc(x.display_name)}</td><td>${esc(x.position_name||'未分配')}</td><td><span class="pill ${x.is_active?'':'warn'}">${x.is_active?'启用':'停用'}</span></td><td>${x.must_change_password?'待修改':'已完成'}</td><td>${esc(x.last_login_at||'从未登录')}</td><td>${esc(x.created_at)}</td><td>${x.role==='owner'?'最高权限账号（不可停用）':`<button class="btn secondary small" onclick="editUser(${x.id})">修改</button>`}</td></tr>`));
+ $('#usersTable').innerHTML=table(['登录账号','显示名称','职位','状态','首次改密','最后登录','创建时间','操作'],users.map(x=>`<tr><td><b>${esc(x.username)}</b></td><td>${esc(x.display_name)}</td><td>${esc(x.position_name||'未分配')}</td><td><span class="pill ${x.is_active?'':'warn'}">${x.is_active?'启用':'停用'}</span></td><td>${x.must_change_password?'待修改':'已完成'}</td><td>${esc(x.last_login_at||'从未登录')}</td><td>${esc(x.created_at)}</td><td>${x.role==='owner'?'最高权限账号（不可停用）':`<button class="btn secondary small" onclick="editUser(${x.id})">修改</button>${x.is_active?` <button class="btn danger small" onclick="deleteUser(${x.id})">软删除</button>`:' <span class="tag">已停用</span>'}`}</td></tr>`));
 }
 function positionOptions(selected='') { return positionsCache.filter(p=>p.is_active&&p.code!=='owner').map(p=>`<option value="${p.id}" ${Number(selected)===Number(p.id)?'selected':''}>${esc(p.name)}</option>`).join(''); }
 function openUser(){
@@ -135,6 +135,12 @@ function openUser(){
 async function editUser(id){
  const users=await api('/users'),u=users.find(x=>Number(x.id)===Number(id));if(!u||u.role==='owner')return;
  modal('修改员工账号',`<div class="formgrid">${field('登录账号','username','text',u.username)}${field('显示名称','display_name','text',u.display_name)}<label class="field">职位<select name="position_id">${positionOptions(u.position_id)}</select></label><label class="field">账号状态<select name="is_active"><option value="true" ${u.is_active?'selected':''}>启用</option><option value="false" ${!u.is_active?'selected':''}>停用</option></select></label>${field('重设密码（可留空，至少 12 位）','reset_password','password','','autocomplete="new-password"')}</div><p class="tag">修改账号或职位后会让该员工所有设备退出；重设密码后要求下次登录更改密码。</p>`,async()=>{const o=read();o.position_id=Number(o.position_id);o.is_active=o.is_active==='true';try{await api('/users/'+id,{method:'PUT',body:JSON.stringify(o)});closeModal();await renderUsers();msg(o.reset_password?'密码已重设。':'员工账号已更新。')}catch(e){msg(e.message,true)}})
+}
+async function deleteUser(id){
+ const users=await api('/users'),u=users.find(x=>Number(x.id)===Number(id));if(!u||u.role==='owner')return;
+ if(!confirm(`确定软删除员工“${u.display_name||u.username}”吗？账号将无法登录，操作记录会保留。`))return;
+ try{await api('/users/'+id,{method:'DELETE',body:'{}'});await renderUsers();msg('员工账号已软删除')}
+ catch(e){msg(e.message,true)}
 }
 async function renderPositions(){
  permissionCatalog=await api('/permissions');positionsCache=await api('/positions');
