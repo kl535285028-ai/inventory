@@ -6,10 +6,14 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "db:create": "wrangler d1 create restaurant-mini-erp-db",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "check": "node --check src/index.js"
+    "check": "node scripts/check-project.mjs && python3 scripts/check-migrations.py && npm run test",
+    "test": "node --disable-warning=ExperimentalWarning tests/commercial-smoke.mjs"
   },
-  "devDependencies": { "wrangler": "^4.0.0" }
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
 }
