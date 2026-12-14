@@ -1,4 +1,4 @@
-name = "restaurant-mini-erp"
+name = "inventory"
 main = "src/index.js"
 compatibility_date = "2026-12-14"
 
