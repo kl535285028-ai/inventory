@@ -202,32 +202,13 @@ async function api(request, env) {
     try { b = raw ? JSON.parse(raw) : {}; } catch { return fail('请求内容不是有效 JSON。'); }
   }
   if (method === 'GET' && path === '/health') return json({ ok: true, app: env.APP_NAME || 'Restaurant Mini ERP', time: new Date().toISOString() });
-
-  // Public-access mode: no erp_session cookie or password is required.
-  // Reuse an existing active app user ID when available so downstream production
-  // routes that associate records with a user can continue to use a valid ID.
-  const accessUser = await one(db, `SELECT id FROM app_users WHERE is_active=1 ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, id LIMIT 1`);
-  const auth = {
-    id: accessUser?.id ?? null,
-    username: 'public-access',
-    display_name: '公开访问',
-    role: 'owner',
-    position_id: null,
-    position_name: '公开访问模式',
-    position_code: 'public',
-    permissions: ['*'],
-    must_change_password: false
-  };
-
-  if (path === '/auth/bootstrap' || path === '/auth/login' || path === '/auth/change-password') {
-    return fail('当前系统已设置为免登录公开访问模式，账号登录功能已停用。', 410);
-  }
-  if (method === 'GET' && path === '/auth/me') {
-    return json({user:{id:auth.id,username:auth.username,display_name:auth.display_name,role:auth.role,position_id:null,position_name:auth.position_name,permissions:auth.permissions,must_change_password:false}});
-  }
-  if (method === 'POST' && path === '/auth/logout') return json({success:true});
-
+  if (method === 'POST' && path === '/auth/bootstrap') return await authBootstrap(request,db,env,b);
+  if (method === 'POST' && path === '/auth/login') return await authLogin(request,db,b);
+  const auth = await currentUser(request,db);
+  if (!auth) return fail('登录已过期或尚未登录，请重新登录。',401);
   b.__auth = auth;
+  if (auth.must_change_password && !['/auth/me','/auth/change-password','/auth/logout'].includes(path)) return fail('首次登录必须先修改初始密码。',403);
+  if (method === 'GET' && path === '/auth/me') return json({user:{id:auth.id,username:auth.username,display_name:auth.display_name,role:auth.role,position_id:auth.position_id||null,position_name:auth.position_name||'',permissions:auth.permissions||[],must_change_password:!!auth.must_change_password}});
   if (method === 'POST' && path === '/auth/change-password') {
     const fresh=await one(db,'SELECT * FROM app_users WHERE id=? AND is_active=1',auth.id),next=String(b.new_password||'');
     if(next.length<12)return fail('新密码至少需要 12 位。');
