@@ -9,7 +9,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "restaurant-mini-erp-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "3dd07c9e-484f-44f3-8b85-7d36d582a803"
 migrations_dir = "migrations"
 
 [vars]
