@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { handleProductionRoute } from '../src/production.js';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const sqlite = new DatabaseSync(':memory:'); sqlite.exec('PRAGMA foreign_keys=ON');
-for (const file of ['0001_initial.sql','0002_erp_modules.sql','0003_commercial_inventory.sql','0004_bootstrap_guard.sql','0005_ledger_integrity.sql']) sqlite.exec(fs.readFileSync(path.join(root,'migrations',file),'utf8'));
+for (const file of ['0001_initial.sql','0002_erp_modules.sql','0003_commercial_inventory.sql','0004_bootstrap_guard.sql','0005_ledger_integrity.sql','0006_custom_positions_permissions.sql']) sqlite.exec(fs.readFileSync(path.join(root,'migrations',file),'utf8'));
 class Stmt {
   constructor(sql){this.sql=sql;this.args=[]}
   bind(...args){this.args=args;return this}
@@ -21,6 +21,8 @@ const manager={id:2,display_name:'Manager',username:'manager',role:'manager'};
 // Seed users, supplier, items, stock and opening movement
 sqlite.prepare("INSERT INTO app_users(username,display_name,password_salt,password_hash,role) VALUES('owner','Owner','s','h','owner')").run();
 sqlite.prepare("INSERT INTO app_users(username,display_name,password_salt,password_hash,role) VALUES('manager','Manager','s','h','manager')").run();
+sqlite.prepare("INSERT INTO app_user_positions(user_id,position_id) SELECT 1,id FROM app_positions WHERE code='owner'").run();
+sqlite.prepare("INSERT INTO app_user_positions(user_id,position_id) SELECT 2,id FROM app_positions WHERE code='manager'").run();
 sqlite.prepare("INSERT INTO suppliers(name,payment_terms) VALUES('Farm Supplier','月结 30 天')").run();
 sqlite.prepare("INSERT INTO items(sku,name,base_unit,purchase_unit,purchase_to_base,last_unit_cost_cents) VALUES('RICE','Rice','kg','bag',10,2000)").run();
 sqlite.prepare("INSERT INTO items(sku,name,base_unit,purchase_unit,purchase_to_base,last_unit_cost_cents) VALUES('CHICKEN','Chicken leg','pcs','carton',12,500)").run();
@@ -116,6 +118,11 @@ if(sqlite.prepare('SELECT quantity FROM stock_balances WHERE item_id=1 AND locat
 
 // Staff can record a purchase order without seeing or writing cost; server uses the latest stored item cost.
 sqlite.prepare("INSERT INTO app_users(username,display_name,password_salt,password_hash,role) VALUES('staff1','Staff','s','h','staff')").run();
+sqlite.prepare("INSERT INTO app_user_positions(user_id,position_id) SELECT 3,id FROM app_positions WHERE code='cashier'").run();
+sqlite.prepare("INSERT OR IGNORE INTO app_position_permissions(position_id,permission_code) SELECT id,'purchasing.create' FROM app_positions WHERE code='cashier'").run();
+sqlite.prepare("INSERT OR IGNORE INTO app_position_permissions(position_id,permission_code) SELECT id,'purchasing.view' FROM app_positions WHERE code='cashier'").run();
+sqlite.prepare("INSERT OR IGNORE INTO app_position_permissions(position_id,permission_code) SELECT id,'receiving.create' FROM app_positions WHERE code='cashier'").run();
+sqlite.prepare("INSERT OR IGNORE INTO app_position_permissions(position_id,permission_code) SELECT id,'receiving.view' FROM app_positions WHERE code='cashier'").run();
 const staffToken='staff-smoke-session';const staffTokenHash=createHash('sha256').update(staffToken).digest('hex');
 sqlite.prepare("INSERT INTO app_sessions(user_id,token_hash,expires_at) VALUES(3,?,'2099-01-01 00:00:00')").run(staffTokenHash);
 const staffPoResponse=await worker.fetch(new Request('https://erp.test/api/purchase-orders',{method:'POST',headers:{'content-type':'application/json','cookie':`erp_session=${staffToken}`,'origin':'https://erp.test'},body:JSON.stringify({supplier_id:1,idempotency_key:'staff-po-no-cost',items:[{item_id:1,purchase_quantity:1}]})}),{DB:d1,ASSETS:{fetch:()=>new Response('asset')}});
@@ -139,7 +146,7 @@ if(staffAp?.amount_cents!==20000)throw new Error('staff receipt tampering change
 
 // First-owner initialization must remain singleton even when two requests race.
 const bootSqlite=new DatabaseSync(':memory:');bootSqlite.exec('PRAGMA foreign_keys=ON');
-for(const file of ['0001_initial.sql','0002_erp_modules.sql','0003_commercial_inventory.sql','0004_bootstrap_guard.sql','0005_ledger_integrity.sql'])bootSqlite.exec(fs.readFileSync(path.join(root,'migrations',file),'utf8'));
+for(const file of ['0001_initial.sql','0002_erp_modules.sql','0003_commercial_inventory.sql','0004_bootstrap_guard.sql','0005_ledger_integrity.sql','0006_custom_positions_permissions.sql'])bootSqlite.exec(fs.readFileSync(path.join(root,'migrations',file),'utf8'));
 class BootStmt{constructor(sql){this.sql=sql;this.args=[]}bind(...args){this.args=args;return this}async all(){return {results:bootSqlite.prepare(this.sql).all(...this.args)}}async first(){return bootSqlite.prepare(this.sql).get(...this.args)||null}async run(){const r=bootSqlite.prepare(this.sql).run(...this.args);return {meta:{last_row_id:Number(r.lastInsertRowid||0),changes:Number(r.changes||0)}}}}
 const bootDb={prepare(sql){return new BootStmt(sql)},async batch(stmts){bootSqlite.exec('BEGIN');try{const out=[];for(const st of stmts){const r=bootSqlite.prepare(st.sql).run(...st.args);out.push({meta:{last_row_id:Number(r.lastInsertRowid||0),changes:Number(r.changes||0)}})}bootSqlite.exec('COMMIT');return out}catch(e){bootSqlite.exec('ROLLBACK');throw e}}};
 const bootstrapReq=(username)=>new Request('https://erp.test/api/auth/bootstrap',{method:'POST',headers:{'content-type':'application/json','origin':'https://erp.test'},body:JSON.stringify({bootstrap_secret:'a-very-long-one-time-secret-for-bootstrap',username,display_name:username,password:'Strong-Test-Password-2026'})});
@@ -150,4 +157,26 @@ if(bootStatuses[0]!==200||bootStatuses[1]!==409)throw new Error('concurrent firs
 if(bootSqlite.prepare('SELECT COUNT(*) n FROM app_users').get().n!==1||bootSqlite.prepare('SELECT COUNT(*) n FROM app_bootstrap_lock').get().n!==1)throw new Error('bootstrap guard allowed more than one initial account');
 const firstBoot=bootResults.find(x=>x.status===200);const firstBootBody=await firstBoot.json();if(!firstBootBody.user?.must_change_password)throw new Error('first owner must be forced to change the bootstrap password');
 
-console.log('PASS: migrations, sales BOM, duplicate import, atomic reversal, purchase-unit receiving, AP invoice, source-receipt-bound return quantity/warehouse guard, AP credit note, AP payment and bank transaction idempotency, weekly targets, transfer idempotency, supplier-grouped internal PO generation (no supplier sending), draft PO editing, received PO edit lock, PO idempotency, stock-count draft cancellation, staff cost isolation including bulk PO and receipt API tampering, concurrent bootstrap singleton guard');
+if(firstBootBody.user?.position_name!=='老板'||!firstBootBody.user?.permissions?.includes('*'))throw new Error('bootstrap owner did not receive system owner position');
+const bootCookie=firstBoot.headers.get('set-cookie')?.match(/erp_session=([^;]+)/)?.[1];if(!bootCookie)throw new Error('bootstrap owner session cookie missing');
+const ownerHeaders={'content-type':'application/json','cookie':`erp_session=${bootCookie}`,'origin':'https://erp.test'};
+const ownerPasswordChange=await worker.fetch(new Request('https://erp.test/api/auth/change-password',{method:'POST',headers:ownerHeaders,body:JSON.stringify({new_password:'Owner-New-Password-2026'})}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});if(ownerPasswordChange.status!==200)throw new Error('owner must be able to complete forced password change');
+const positionsResponse=await worker.fetch(new Request('https://erp.test/api/positions',{headers:ownerHeaders}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+const positions=await positionsResponse.json();if(positionsResponse.status!==200||!positions.some(x=>x.code==='cashier')||!positions.some(x=>x.code==='manager'))throw new Error('built-in cashier/manager positions missing '+JSON.stringify(positions));
+const cashierPosition=positions.find(x=>x.code==='cashier');
+const createUserResponse=await worker.fetch(new Request('https://erp.test/api/users',{method:'POST',headers:ownerHeaders,body:JSON.stringify({username:'cashier01',display_name:'Cashier One',position_id:cashierPosition.id,password:'Cashier-First-Password-2026'})}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+const createdUser=await createUserResponse.json();if(createUserResponse.status!==201||!createdUser.id)throw new Error('owner could not create employee account '+JSON.stringify(createdUser));
+const userCount=bootSqlite.prepare('SELECT COUNT(*) n FROM app_users').get().n;if(userCount!==2)throw new Error('bootstrap should create one owner; additional account should only be created through owner UI');
+let secondOwnerBlocked=false;try{bootSqlite.prepare("INSERT INTO app_users(username,display_name,password_salt,password_hash,role) VALUES('second-owner-direct','Second Owner','s','h','owner')").run()}catch{secondOwnerBlocked=true}if(!secondOwnerBlocked)throw new Error('database must enforce one highest-privilege owner account');
+let promotionBlocked=false;try{bootSqlite.prepare("UPDATE app_users SET role='owner' WHERE username='cashier01'").run()}catch{promotionBlocked=true}if(!promotionBlocked)throw new Error('database must prevent promoting employees to owner');
+const ownerCreateResponse=await worker.fetch(new Request('https://erp.test/api/users',{method:'POST',headers:ownerHeaders,body:JSON.stringify({username:'secondboss',display_name:'Second Boss',position_id:positions.find(x=>x.code==='owner').id,password:'Second-Owner-Password-2026'})}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+if(ownerCreateResponse.status!==400)throw new Error('owner position must not be assigned to newly created employees');
+const customPositionResponse=await worker.fetch(new Request('https://erp.test/api/positions',{method:'POST',headers:ownerHeaders,body:JSON.stringify({name:'盘点专员',description:'只可查看货品与盘点',permissions:['dashboard.view','items.view','stock.counts.view']})}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+const customPosition=await customPositionResponse.json();if(customPositionResponse.status!==201||!customPosition.id)throw new Error('custom position creation failed '+JSON.stringify(customPosition));
+const cashierLogin=await worker.fetch(new Request('https://erp.test/api/auth/login',{method:'POST',headers:{'content-type':'application/json','origin':'https://erp.test'},body:JSON.stringify({username:'cashier01',password:'Cashier-First-Password-2026'})}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+if(cashierLogin.status!==200)throw new Error('new staff account login failed '+JSON.stringify(await cashierLogin.json()));
+const cashierCookie=cashierLogin.headers.get('set-cookie')?.match(/erp_session=([^;]+)/)?.[1];
+const deniedFinance=await worker.fetch(new Request('https://erp.test/api/reports/summary',{headers:{'cookie':`erp_session=${cashierCookie}`}}),{DB:bootDb,ASSETS:{fetch:()=>new Response('asset')}});
+if(deniedFinance.status!==403)throw new Error('cashier without finance permission should be denied');
+
+console.log('PASS: migrations, sales BOM, duplicate import, atomic reversal, purchase-unit receiving, AP invoice, source-receipt-bound return quantity/warehouse guard, AP credit note, AP payment and bank transaction idempotency, weekly targets, transfer idempotency, supplier-grouped internal PO generation (no supplier sending), draft PO editing, received PO edit lock, PO idempotency, stock-count draft cancellation, staff cost isolation including bulk PO and receipt API tampering, concurrent bootstrap singleton guard, one-owner bootstrap, employee account creation, editable job positions, and server-side permission enforcement');
