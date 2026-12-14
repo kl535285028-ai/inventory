@@ -24,7 +24,7 @@
 
 - [ ] 检查 `_cf_KV` 中迁移追踪、线上 `sqlite_master`、表字段与索引。
 - [ ] 确认 `0001_initial.sql`、`0002_erp_modules.sql` 已在该 D1 应用，并确认新增迁移的顺序及执行状态。
-- [ ] 分别确认 `0003_commercial_inventory.sql`、`0004_bootstrap_guard.sql`、`0005_ledger_integrity.sql` 的远端迁移状态。若某一迁移已登记或其对象已由人工创建，绝不能重复执行；先逐项比对 schema 与迁移追踪记录。只有尚未执行且结构兼容的版本才可应用。
+- [ ] 分别确认 `0003_commercial_inventory.sql`、`0004_bootstrap_guard.sql`、`0005_ledger_integrity.sql`、`0006_custom_positions_permissions.sql` 的远端迁移状态。若某一迁移已登记或其对象已由人工创建，绝不能重复执行；先逐项比对 schema 与迁移追踪记录。只有尚未执行且结构兼容的版本才可应用。
 - [ ] 将完整备份复制到安全位置，并做本地导入恢复演练，至少能查询 items、stock_balances、stock_movements、purchase_orders、suppliers。
 
 ## B. 数据质量检查（必须）
@@ -53,9 +53,9 @@ FROM suppliers GROUP BY lower(trim(name)) HAVING COUNT(*)>1;
 
 ## C. 迁移演练
 
-- [ ] 在本地空库运行 0001–0005 全套迁移；`npm run check` 必须通过。
+- [ ] 在本地空库运行 0001–0006 全套迁移；`npm run check` 必须通过。
 - [ ] 用远端备份恢复成单独的本地测试库；确保现有记录完整。
-- [ ] 将尚未执行的 0003 / 0004 / 0005 按顺序应用到测试副本，比较 migration 前后 items / suppliers / stock_balances 行数及汇总值。
+- [ ] 将尚未执行的 0003 / 0004 / 0005 / 0006 按顺序应用到测试副本，比较 migration 前后 items / suppliers / stock_balances 行数及汇总值。
 - [ ] 检查迁移基准流水：`reference_type='migration_baseline'` 仅用于将升级前余额和新账本对齐；确认其数量等于原余额减去原流水总和。
 - [ ] 在测试库走按供应商生成内部采购单（仅生成、不发送）、收货、配方、POS 销售导入、冲销、采购退货、付款、盘点和调拨完整流程。
 
@@ -77,7 +77,7 @@ FROM suppliers GROUP BY lower(trim(name)) HAVING COUNT(*)>1;
    npx wrangler secret delete BOOTSTRAP_ADMIN_PASSWORD
    ```
 
-7. 老板登录并改密码；建立店长和员工账号。
+7. 老板登录并改密码；进入「员工权限」创建职位、配置权限，再建立普通员工账号。最高权限老板账号只通过首次初始化创建。
 8. 设定仓库、货品、基本单位、采购单位换算、默认供应商、每周目标库存。
 9. 完善全部 POS SKU 映射和 BOM；运行配方测试 CSV，检查材料扣减是否正确。
 10. 选一天做并行核对：POS 销售报表、理论配方消耗、库存账本、实物盘点。无差异解释前不切正式。
@@ -97,6 +97,13 @@ FROM suppliers GROUP BY lower(trim(name)) HAVING COUNT(*)>1;
 - [ ] 真实线上 D1 schema 与 migration status 核对。
 - [ ] 备份恢复演练成功。
 - [ ] 至少一个完整营业日的库存核对通过。
-- [ ] 管理员 / 店长 / 员工越权测试通过。
+- [ ] 老板 / 自定义职位 / 员工 API 权限越权测试通过；职位权限变更后立即生效。
 - [ ] 两名员工并发提交同一收货 / 同一销售结单时只入账一次。
 - [ ] 付款、贷项、供应商余额与现金/银行账户余额对得上。
+
+## 账号与职位权限上线确认
+
+- [ ] 0006 依赖 0003 的 `app_users`，并应在初始化老板账号前应用。
+- [ ] 检查线上 `app_users` 是否已经存在多个 `role=owner`；如有，停止 0006，人工核实，不自动删除。
+- [ ] 0006 建立单一老板账号唯一索引；后台不能新增第二个老板账号，也不能将员工提升为老板。
+- [ ] 老板可在员工权限页面新增员工、职位并配置权限；至少用老板、店长、收银账号实测允许与拒绝的 API。
