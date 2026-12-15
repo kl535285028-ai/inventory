@@ -1,5 +1,0 @@
-sales_sku,sales_name,inventory_sku,inventory_name,quantity_per_sale,base_unit
-F001,炸鸡腿饭,RICE001,白米,0.15,kg
-F001,炸鸡腿饭,CHICKEN001,鸡腿,1,pcs
-F001,炸鸡腿饭,OIL001,食用油,0.02,L
-F001,炸鸡腿饭,SEASON001,调味料,0.01,kg

@@ -68,6 +68,13 @@ async function passwordHash(password,saltHex) {
   return {salt:toHex(salt),hash:toHex(bits)};
 }
 function safeEqual(a,b) { const x=new TextEncoder().encode(String(a)), y=new TextEncoder().encode(String(b)); if(x.length!==y.length)return false; let v=0; for(let i=0;i<x.length;i++)v|=x[i]^y[i]; return v===0; }
+function strongPassword(password) {
+  const v=String(password||'');
+  if(v.length<12||v.length>128)return false;
+  if(/^(\d)\1+$/.test(v)||/^([a-zA-Z])\1+$/.test(v))return false;
+  if(/^(0123456789|123456789012|111122223333|012345678|88888888|password|qwerty)/i.test(v))return false;
+  return /\d/.test(v)&&/[A-Za-z]/.test(v);
+}
 function cookieValue(request,name) { const cookie=request.headers.get('Cookie')||''; for(const part of cookie.split(';')){const [k,...v]=part.trim().split('=');if(k===name)return v.join('=');} return ''; }
 async function permissionCodes(db,user) {
   if (user?.role === 'owner') return ['*'];
@@ -140,20 +147,39 @@ function sessionCookie(request,token,maxAge=43200) {
 }
 async function authLogin(request,db,body) {
   const username=s(body.username),password=String(body.password||'');
-  if(!username||!password)return fail('请输入账号和密码。',400);
+  if(!/^[A-Za-z0-9._-]{3,40}$/.test(username)||!password)return fail('请输入有效账号和密码。',400);
   const ipHash=await sha256(request.headers.get('CF-Connecting-IP')||'unknown-client');
   await db.prepare(`DELETE FROM auth_login_attempts WHERE created_at<datetime('now','-30 days')`).run();
   const attempts=await one(db,`SELECT COUNT(*) n FROM auth_login_attempts WHERE username=? COLLATE NOCASE AND ip_hash=? AND succeeded=0 AND created_at>=datetime('now','-15 minutes')`,username,ipHash);
-  if(n(attempts?.n)>=10)return fail('登录尝试次数过多，请 15 分钟后再试。',429);
+  if(n(attempts?.n)>=10) {
+    await db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,details_json) VALUES(?,'login_throttled','authentication',?)`).bind(username,JSON.stringify({username,ip_hash:ipHash})).run();
+    return fail('登录尝试次数过多，请 15 分钟后再试。',429);
+  }
   const user=await one(db,'SELECT * FROM app_users WHERE username=? COLLATE NOCASE AND is_active=1',username);
-  if(!user){await db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,0)').bind(username,ipHash).run();return fail('账号或密码错误。',401);}
+  if(!user){
+    await db.batch([
+      db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,0)').bind(username,ipHash),
+      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,details_json) VALUES(?,'login_failed','authentication',?)`).bind(username,JSON.stringify({username,ip_hash:ipHash}))
+    ]);
+    return fail('账号或密码错误。',401);
+  }
   const computed=await passwordHash(password,user.password_salt);
-  if(!safeEqual(computed.hash,user.password_hash)){await db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,0)').bind(username,ipHash).run();return fail('账号或密码错误。',401);}
-  await db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,1)').bind(username,ipHash).run();
+  if(!safeEqual(computed.hash,user.password_hash)){
+    await db.batch([
+      db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,0)').bind(username,ipHash),
+      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,'login_failed','authentication',?,?)`).bind(username,user.id,JSON.stringify({username,ip_hash:ipHash}))
+    ]);
+    return fail('账号或密码错误。',401);
+  }
   const token=toHex(crypto.getRandomValues(new Uint8Array(32)));
   const tokenHash=await sha256(token);
-  await db.prepare(`DELETE FROM app_sessions WHERE expires_at<=datetime('now') OR user_id=?`).bind(user.id).run();
-  await db.prepare(`INSERT INTO app_sessions(user_id,token_hash,expires_at) VALUES(?,?,datetime('now','+12 hours'))`).bind(user.id,tokenHash).run();
+  await db.batch([
+    db.prepare(`DELETE FROM app_sessions WHERE expires_at<=datetime('now') OR user_id=?`).bind(user.id),
+    db.prepare(`INSERT INTO app_sessions(user_id,token_hash,expires_at) VALUES(?,?,datetime('now','+12 hours'))`).bind(user.id,tokenHash),
+    db.prepare('INSERT INTO auth_login_attempts(username,ip_hash,succeeded) VALUES(?,?,1)').bind(username,ipHash),
+    db.prepare('UPDATE app_users SET last_login_at=CURRENT_TIMESTAMP WHERE id=?').bind(user.id),
+    db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,'login','app_user',?,?)`).bind(user.display_name,user.id,JSON.stringify({username,ip_hash:ipHash}))
+  ]);
   const positioned=await one(db,`SELECT p.id position_id,p.name position_name,p.code position_code FROM app_user_positions up JOIN app_positions p ON p.id=up.position_id WHERE up.user_id=?`,user.id);
   const permissions=await permissionCodes(db,{...user,...positioned});
   const response=json({success:true,user:{id:user.id,username:user.username,display_name:user.display_name,role:user.role,position_id:positioned?.position_id||null,position_name:positioned?.position_name||'',permissions,must_change_password:!!user.must_change_password}});
@@ -167,7 +193,7 @@ async function authBootstrap(request,db,env,body) {
   if(n(count?.n)>0)return fail('系统管理员已经初始化，不能再次执行首次初始化。',409);
   if(!safeEqual(String(body.bootstrap_secret||''),expected))return fail('初始化密钥不正确。',403);
   const username=s(body.username),display=s(body.display_name)||username,password=String(body.password||'');
-  if(!/^[A-Za-z0-9._-]{3,40}$/.test(username)||password.length<12)return fail('账号须为 3–40 位英文、数字或 ._-；密码至少 12 位。');
+  if(!/^[A-Za-z0-9._-]{3,40}$/.test(username)||!strongPassword(password))return fail('账号须为 3–40 位英文、数字或 ._-；密码至少 12 位且须同时包含字母和数字，不能使用常见、重复或连续序列。');
   const h=await passwordHash(password);
   try {
     await db.batch([
@@ -202,6 +228,13 @@ async function api(request, env) {
     try { b = raw ? JSON.parse(raw) : {}; } catch { return fail('请求内容不是有效 JSON。'); }
   }
   if (method === 'GET' && path === '/health') return json({ ok: true, app: env.APP_NAME || 'Restaurant Mini ERP', time: new Date().toISOString() });
+  if (method === 'GET' && path === '/auth/status') {
+    const [users,lock]=await Promise.all([
+      one(db,'SELECT COUNT(*) n FROM app_users'),
+      one(db,'SELECT id FROM app_bootstrap_lock WHERE id=1')
+    ]);
+    return json({initialized:n(users?.n)>0||!!lock});
+  }
   if (method === 'POST' && path === '/auth/bootstrap') return await authBootstrap(request,db,env,b);
   if (method === 'POST' && path === '/auth/login') return await authLogin(request,db,b);
   const auth = await currentUser(request,db);
@@ -211,7 +244,7 @@ async function api(request, env) {
   if (method === 'GET' && path === '/auth/me') return json({user:{id:auth.id,username:auth.username,display_name:auth.display_name,role:auth.role,position_id:auth.position_id||null,position_name:auth.position_name||'',permissions:auth.permissions||[],must_change_password:!!auth.must_change_password}});
   if (method === 'POST' && path === '/auth/change-password') {
     const fresh=await one(db,'SELECT * FROM app_users WHERE id=? AND is_active=1',auth.id),next=String(b.new_password||'');
-    if(next.length<12)return fail('新密码至少需要 12 位。');
+    if(!strongPassword(next))return fail('新密码至少需要 12 位且须同时包含字母和数字，不能使用常见、重复或连续序列。');
     if(!fresh.must_change_password){const check=await passwordHash(String(b.current_password||''),fresh.password_salt);if(!safeEqual(check.hash,fresh.password_hash))return fail('当前密码不正确。',403);}
     const h=await passwordHash(next);
     const token=cookieValue(request,'erp_session');
@@ -224,7 +257,11 @@ async function api(request, env) {
     return json({success:true});
   }
   if (method === 'POST' && path === '/auth/logout') {
-    const token=cookieValue(request,'erp_session'); if(token) await db.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(await sha256(token)).run();
+    const token=cookieValue(request,'erp_session');
+    if(token) await db.batch([
+      db.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(await sha256(token)),
+      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,'logout','app_user',?,'{}')`).bind(actor(b),auth.id)
+    ]);
     const response=json({success:true}); const h=new Headers(response.headers); h.append('Set-Cookie',sessionCookie(request,'',0)); return new Response(response.body,{status:200,headers:h});
   }
   const systemAdminRoute = path === '/users' || path.startsWith('/users/') || path === '/positions' || path.startsWith('/positions/') || path === '/permissions';
@@ -236,10 +273,10 @@ async function api(request, env) {
     return fail(`当前职位未获准执行此操作（${requiredPermission}）。`,403);
   }
 
-  if (method === 'GET' && path === '/users') return json(await rows(db,`SELECT u.id,u.username,u.display_name,u.role,u.is_active,u.must_change_password,u.created_at,up.position_id,p.name position_name,p.code position_code FROM app_users u LEFT JOIN app_user_positions up ON up.user_id=u.id LEFT JOIN app_positions p ON p.id=up.position_id ORDER BY u.id`));
+  if (method === 'GET' && path === '/users') return json(await rows(db,`SELECT u.id,u.username,u.display_name,u.role,u.is_active,u.must_change_password,u.created_at,u.last_login_at,up.position_id,p.name position_name,p.code position_code FROM app_users u LEFT JOIN app_user_positions up ON up.user_id=u.id LEFT JOIN app_positions p ON p.id=up.position_id ORDER BY u.id`));
   if (method === 'POST' && path === '/users') {
     const username=s(b.username),display=s(b.display_name)||username,password=String(b.password||''),positionId=n(b.position_id);
-    if(!/^[A-Za-z0-9._-]{3,40}$/.test(username)||password.length<12||!positionId)return fail('账号须为 3–40 位英文、数字或 ._-；密码至少 12 位，并选择一个职位。');
+    if(!/^[A-Za-z0-9._-]{3,40}$/.test(username)||!strongPassword(password)||!positionId)return fail('账号须为 3–40 位英文、数字或 ._-；密码至少 12 位且须同时包含字母和数字，并选择一个职位。');
     const position=await one(db,'SELECT id,code,name FROM app_positions WHERE id=? AND is_active=1',positionId);
     if(!position||position.code==='owner')return fail('请选择有效的普通职位；最高权限老板账号只能通过首次初始化创建。');
     const h=await passwordHash(password),legacyRole=position.code==='manager'?'manager':'staff';
@@ -254,21 +291,37 @@ async function api(request, env) {
   }
   const userMatch=path.match(/^\/users\/(\d+)$/);
   if(method==='PUT'&&userMatch){
-    const id=Number(userMatch[1]),target=await one(db,'SELECT id,role,is_active FROM app_users WHERE id=?',id);
+    const id=Number(userMatch[1]),target=await one(db,'SELECT id,username,role,is_active FROM app_users WHERE id=?',id);
     if(!target)return fail('找不到员工。',404);
     if(target.role==='owner')return fail('最高权限老板账号不可在员工管理中修改或停用，请由老板本人修改密码。',403);
+    const username=s(b.username)||target.username;
+    if(!/^[A-Za-z0-9._-]{3,40}$/.test(username))return fail('登录账号须为 3–40 位英文、数字或 ._-。');
     const positionId=n(b.position_id),position=await one(db,'SELECT id,code,name FROM app_positions WHERE id=? AND is_active=1',positionId);
     if(!position||position.code==='owner')return fail('请选择有效的普通职位。');
     const active=b.is_active===false?0:1,resetPassword=String(b.reset_password||'');
-    if(resetPassword&&resetPassword.length<12)return fail('重设密码至少需要 12 位。');
+    if(resetPassword&&!strongPassword(resetPassword))return fail('重设密码至少需要 12 位且须同时包含字母和数字，不能使用常见、重复或连续序列。');
     const resetHash=resetPassword?await passwordHash(resetPassword):null,legacyRole=position.code==='manager'?'manager':'staff';
     const stmts=[
-      db.prepare(`UPDATE app_users SET display_name=?,role=?,is_active=?,password_salt=COALESCE(?,password_salt),password_hash=COALESCE(?,password_hash),must_change_password=CASE WHEN ?=1 THEN 1 ELSE must_change_password END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(s(b.display_name)||'未命名员工',legacyRole,active,resetHash?.salt||null,resetHash?.hash||null,resetPassword?1:0,id),
+      db.prepare(`UPDATE app_users SET username=?,display_name=?,role=?,is_active=?,password_salt=COALESCE(?,password_salt),password_hash=COALESCE(?,password_hash),must_change_password=CASE WHEN ?=1 THEN 1 ELSE must_change_password END,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(username,s(b.display_name)||'未命名员工',legacyRole,active,resetHash?.salt||null,resetHash?.hash||null,resetPassword?1:0,id),
       db.prepare('DELETE FROM app_sessions WHERE user_id=?').bind(id),
       db.prepare('INSERT INTO app_user_positions(user_id,position_id) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET position_id=excluded.position_id').bind(id,positionId),
-      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,?,?,?,?)`).bind(actor(b),resetPassword?'reset_user_password':'update_user','app_user',id,JSON.stringify({position:position.name,is_active:active===1,password_reset:!!resetPassword}))
+      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,?,?,?,?)`).bind(actor(b),resetPassword?'reset_user_password':'update_user','app_user',id,JSON.stringify({username,position:position.name,is_active:active===1,password_reset:!!resetPassword}))
     ];
-    await db.batch(stmts);return json({success:true,password_reset:!!resetPassword});
+    try { await db.batch(stmts); }
+    catch(e) { if(String(e.message||'').toLowerCase().includes('unique'))return fail('登录账号已存在，请换一个账号。',409); throw e; }
+    return json({success:true,password_reset:!!resetPassword});
+  }
+  if(method==='DELETE'&&userMatch){
+    const id=Number(userMatch[1]),target=await one(db,'SELECT id,username,role,is_active FROM app_users WHERE id=?',id);
+    if(!target)return fail('找不到员工。',404);
+    if(target.role==='owner')return fail('最高权限老板账号不可软删除。',403);
+    if(!target.is_active)return json({success:true,already_deleted:true});
+    await db.batch([
+      db.prepare('UPDATE app_users SET is_active=0,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(id),
+      db.prepare('DELETE FROM app_sessions WHERE user_id=?').bind(id),
+      db.prepare(`INSERT INTO audit_logs(actor,action,entity_type,entity_id,details_json) VALUES(?,?,?,?,?)`).bind(actor(b),'soft_delete_user','app_user',id,JSON.stringify({username:target.username}))
+    ]);
+    return json({success:true,soft_deleted:true});
   }
   if (method === 'GET' && path === '/permissions') return json(await rows(db,'SELECT code,module,label,description,sort_order FROM app_permissions ORDER BY sort_order,module,label'));
   if (method === 'GET' && path === '/positions') {

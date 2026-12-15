@@ -24,7 +24,7 @@
 
 - [ ] 检查 `_cf_KV` 中迁移追踪、线上 `sqlite_master`、表字段与索引。
 - [ ] 确认 `0001_initial.sql`、`0002_erp_modules.sql` 已在该 D1 应用，并确认新增迁移的顺序及执行状态。
-- [ ] 分别确认 `0003_commercial_inventory.sql`、`0004_bootstrap_guard.sql`、`0005_ledger_integrity.sql`、`0006_custom_positions_permissions.sql` 的远端迁移状态。若某一迁移已登记或其对象已由人工创建，绝不能重复执行；先逐项比对 schema 与迁移追踪记录。只有尚未执行且结构兼容的版本才可应用。
+- [ ] 确认 `0003`–`0009` 的远端迁移状态。`0007` / `0008` 当前为空迁移，防止创建或重设共享凭据；`0009` 只新增最后登录时间字段。若旧版 `0007` / `0008` 已执行，检查登录审计并安全轮换相关管理员凭据；修改仓库文件不会回滚已经执行的 D1 迁移。
 - [ ] 将完整备份复制到安全位置，并做本地导入恢复演练，至少能查询 items、stock_balances、stock_movements、purchase_orders、suppliers。
 
 ## B. 数据质量检查（必须）
@@ -53,7 +53,7 @@ FROM suppliers GROUP BY lower(trim(name)) HAVING COUNT(*)>1;
 
 ## C. 迁移演练
 
-- [ ] 在本地空库运行 0001–0006 全套迁移；`npm run check` 必须通过。
+- [ ] 在本地空库运行 0001–0009 全套迁移；`npm run check` 必须通过。
 - [ ] 用远端备份恢复成单独的本地测试库；确保现有记录完整。
 - [ ] 将尚未执行的 0003 / 0004 / 0005 / 0006 按顺序应用到测试副本，比较 migration 前后 items / suppliers / stock_balances 行数及汇总值。
 - [ ] 检查迁移基准流水：`reference_type='migration_baseline'` 仅用于将升级前余额和新账本对齐；确认其数量等于原余额减去原流水总和。
@@ -65,7 +65,7 @@ FROM suppliers GROUP BY lower(trim(name)) HAVING COUNT(*)>1;
 2. 再导出一次完整 D1 备份。
 3. 根据 migration list 确认只应用未执行且 schema 兼容的迁移。不要重跑 0001 / 0002。
 4. 部署后端和静态前端代码。保留当前 Worker 名称与 D1 binding，不创建新 D1。
-5. 初始化第一个老板用户；先设置 Secret：
+5. 初始化第一个老板用户；网页上的初始化入口只在 D1 中没有用户/初始化锁时显示。先设置 Secret：
 
    ```bash
    npx wrangler secret put BOOTSTRAP_ADMIN_PASSWORD

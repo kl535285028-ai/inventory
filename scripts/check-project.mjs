@@ -24,4 +24,10 @@ if (!html.includes('stock-counts/template') || !html.includes('importCountCSV'))
 if (!html.includes('submitSalesCSV') || !html.includes('openRecipe')) {
   throw new Error('销售结单或配方界面未包含在页面');
 }
+if (!html.includes('/auth/status') || !html.includes('bootstrapForm') || !html.includes('/auth/bootstrap')) {
+  throw new Error('首次管理员初始化页面或安全状态接口缺失');
+}
+if (html.includes('downloadSalesSample') || html.includes('示例资料，请替换或删除')) {
+  throw new Error('页面仍包含带模拟业务数据的 CSV 示例');
+}
 process.stdout.write('OK required UI entry points present\n');

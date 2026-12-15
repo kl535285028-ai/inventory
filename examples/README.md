@@ -1,2 +1,0 @@
-- `pos_daily_sales_sample.csv`：POS 每日结单示例。上传系统后选择 SKU、销售数量、商品名称和销售金额列。
-- `recipe_bom_example.csv`：配方设置参考。当前在系统「销售商品配方」页面逐项录入；此示例 CSV 仅用于整理配方，不是系统 CSV 导入接口。

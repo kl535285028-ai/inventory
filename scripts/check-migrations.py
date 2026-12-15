@@ -31,8 +31,10 @@ except sqlite3.IntegrityError:
     pass
 print('OK non-negative stock balance triggers')
 
-# First-owner bootstrap lock is a one-row immutable singleton.
-db.execute("INSERT INTO app_bootstrap_lock(id,initialized_by) VALUES(1,'owner')")
+# First-owner bootstrap lock is a one-row immutable singleton. A previously
+# initialized database may already contain the singleton row.
+db.execute("INSERT OR IGNORE INTO app_bootstrap_lock(id,initialized_by) VALUES(1,'owner')")
+assert db.execute('SELECT COUNT(*) FROM app_bootstrap_lock').fetchone()[0] == 1
 try:
     db.execute("INSERT INTO app_bootstrap_lock(id,initialized_by) VALUES(1,'attacker')")
     raise AssertionError('bootstrap singleton lock accepted a second owner')

@@ -94,29 +94,53 @@ FROM app_users u
 JOIN app_positions p ON p.code=CASE WHEN u.role='owner' THEN 'owner' WHEN u.role='manager' THEN 'manager' ELSE 'cashier' END;
 
 -- Safe starter permissions for the built-in positions. The owner always has full access in the Worker.
+WITH starter_permissions(position_code,permission_code) AS (
+  VALUES
+    ('manager','dashboard.view'),
+    ('manager','items.view'),
+    ('manager','items.create'),
+    ('manager','items.edit'),
+    ('manager','suppliers.view'),
+    ('manager','suppliers.manage'),
+    ('manager','locations.view'),
+    ('manager','reorder.view'),
+    ('manager','purchasing.view'),
+    ('manager','purchasing.create'),
+    ('manager','purchasing.edit'),
+    ('manager','purchasing.cancel'),
+    ('manager','receiving.view'),
+    ('manager','receiving.create'),
+    ('manager','stock.movements.view'),
+    ('manager','stock.movements.adjust'),
+    ('manager','stock.counts.view'),
+    ('manager','stock.counts.create'),
+    ('manager','stock.counts.post'),
+    ('manager','stock.transfers.view'),
+    ('manager','stock.transfers.create'),
+    ('manager','recipes.view'),
+    ('manager','recipes.manage'),
+    ('manager','sales.mappings.view'),
+    ('manager','sales.mappings.manage'),
+    ('manager','sales.closeouts.view'),
+    ('manager','sales.closeouts.import'),
+    ('manager','sales.closeouts.reverse'),
+    ('manager','weekly_targets.view'),
+    ('manager','weekly_targets.manage'),
+    ('manager','supplier_returns.view'),
+    ('manager','supplier_returns.create'),
+    ('manager','finance.ap.view'),
+    ('manager','reports.view'),
+    ('manager','audit.view'),
+    ('manager','finance.costs.view'),
+    ('manager','dashboard.financials.view'),
+    ('cashier','dashboard.view'),
+    ('cashier','items.view'),
+    ('cashier','suppliers.view')
+)
 INSERT OR IGNORE INTO app_position_permissions(position_id,permission_code)
-SELECT p.id, x.permission_code
+SELECT p.id,s.permission_code
 FROM app_positions p
-JOIN (
- SELECT 'manager' position_code, 'dashboard.view' permission_code UNION ALL
- SELECT 'manager','items.view' UNION ALL SELECT 'manager','items.create' UNION ALL SELECT 'manager','items.edit' UNION ALL
- SELECT 'manager','suppliers.view' UNION ALL SELECT 'manager','suppliers.manage' UNION ALL
- SELECT 'manager','locations.view' UNION ALL SELECT 'manager','reorder.view' UNION ALL
- SELECT 'manager','purchasing.view' UNION ALL SELECT 'manager','purchasing.create' UNION ALL SELECT 'manager','purchasing.edit' UNION ALL SELECT 'manager','purchasing.cancel' UNION ALL
- SELECT 'manager','receiving.view' UNION ALL SELECT 'manager','receiving.create' UNION ALL
- SELECT 'manager','stock.movements.view' UNION ALL SELECT 'manager','stock.movements.adjust' UNION ALL
- SELECT 'manager','stock.counts.view' UNION ALL SELECT 'manager','stock.counts.create' UNION ALL SELECT 'manager','stock.counts.post' UNION ALL
- SELECT 'manager','stock.transfers.view' UNION ALL SELECT 'manager','stock.transfers.create' UNION ALL
- SELECT 'manager','recipes.view' UNION ALL SELECT 'manager','recipes.manage' UNION ALL
- SELECT 'manager','sales.mappings.view' UNION ALL SELECT 'manager','sales.mappings.manage' UNION ALL
- SELECT 'manager','sales.closeouts.view' UNION ALL SELECT 'manager','sales.closeouts.import' UNION ALL SELECT 'manager','sales.closeouts.reverse' UNION ALL
- SELECT 'manager','weekly_targets.view' UNION ALL SELECT 'manager','weekly_targets.manage' UNION ALL
- SELECT 'manager','supplier_returns.view' UNION ALL SELECT 'manager','supplier_returns.create' UNION ALL
- SELECT 'manager','finance.ap.view' UNION ALL SELECT 'manager','reports.view' UNION ALL SELECT 'manager','audit.view' UNION ALL
- SELECT 'manager','finance.costs.view' UNION ALL SELECT 'manager','dashboard.financials.view' UNION ALL
- SELECT 'cashier','dashboard.view' UNION ALL SELECT 'cashier','items.view' UNION ALL SELECT 'cashier','suppliers.view'
-) x ON x.position_code=p.code
-WHERE p.code IN ('manager','cashier');
+JOIN starter_permissions s ON s.position_code=p.code;
 
 -- Enforce a single highest-privilege account at the database layer as well as the API.
 -- If legacy data already contains multiple owners, this migration intentionally fails
