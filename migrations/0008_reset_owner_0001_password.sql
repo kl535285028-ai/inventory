@@ -1,2 +1,0 @@
--- Retained as an empty migration for installations that already recorded this version.
--- Credential changes must be owner-initiated and must never reset a live account.
